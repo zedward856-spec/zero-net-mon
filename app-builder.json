@@ -19,7 +19,7 @@
     ],
     "icon": "store/icon-256.png",
     "license": "MIT",
-    "source_repo": "",
+    "source_repo": "https://github.com/zedward856-spec/zero-net-mon",
     "author": {
       "github": "zedward856-spec",
       "display_name": "sl01220"
