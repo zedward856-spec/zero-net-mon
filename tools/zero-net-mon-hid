@@ -1,0 +1,76 @@
+#!/bin/bash
+# zero-net-mon-hid on|off|status
+# Adds (or removes) a USB keyboard function on the CardputerZero's device port (the right USB-C),
+# next to whatever gadget is already there (the stock image's adb), so a PC on that port sees a
+# keyboard that Zero Net Mon types into through /dev/hidg*. Run as root (the app uses sudo -n).
+# It only ever touches its own function "hid.znm"; the existing gadget is unbound and rebound
+# once, which drops adb over USB for about a second.
+set -u
+G=/sys/kernel/config/usb_gadget
+FN=hid.znm
+say() { echo "$*"; }
+[ "$(id -u)" = 0 ] || { say "Needs root"; exit 1; }
+modprobe libcomposite 2>/dev/null
+mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config 2>/dev/null
+[ -d "$G" ] || { say "No USB gadget support in this kernel"; exit 3; }
+UDC=$(ls /sys/class/udc 2>/dev/null | head -n1)
+[ -n "$UDC" ] || { say "No device port (USB in host mode)"; exit 2; }
+
+GD=""
+for g in "$G"/*/; do
+  g=${g%/}
+  [ -f "$g/UDC" ] && [ "$(cat "$g/UDC")" = "$UDC" ] && GD=$g
+done
+if [ -z "$GD" ] && [ -d "$G/znm" ]; then GD=$G/znm; fi
+
+user_owns() {   # give the calling user the hidg node(s) of our function
+  local u=${SUDO_USER:-}
+  [ -n "$u" ] || return 0
+  for n in /dev/hidg*; do [ -e "$n" ] && chown "$u" "$n" && chmod 600 "$n"; done
+}
+
+case "${1:-}" in
+status)
+  say "udc=$UDC state=$(cat /sys/class/udc/$UDC/state) gadget=${GD:-none} hid=$([ -n "$GD" ] && [ -d "$GD/functions/$FN" ] && echo yes || echo no)"
+  ;;
+on)
+  if [ -z "$GD" ]; then            # nothing on the port yet: a gadget of our own
+    GD=$G/znm
+    mkdir -p "$GD/strings/0x409" "$GD/configs/c.1/strings/0x409" || { say "Can't make a gadget"; exit 4; }
+    echo 0x1d6b > "$GD/idVendor"; echo 0x0104 > "$GD/idProduct"
+    echo 0x0100 > "$GD/bcdDevice"; echo 0x0200 > "$GD/bcdUSB"
+    echo Zedward > "$GD/strings/0x409/manufacturer"
+    echo "Zero Net Mon keyboard" > "$GD/strings/0x409/product"
+    echo "znm0001" > "$GD/strings/0x409/serialnumber"
+    echo keyboard > "$GD/configs/c.1/strings/0x409/configuration"
+    echo 100 > "$GD/configs/c.1/MaxPower"
+  fi
+  C=$(ls -d "$GD"/configs/*/ | head -n1); C=${C%/}
+  if [ -e "$C/$FN" ]; then user_owns; say "already on"; exit 0; fi
+  F=$GD/functions/$FN
+  mkdir -p "$F" || { say "Can't add the keyboard function"; exit 4; }
+  echo 1 > "$F/protocol"; echo 1 > "$F/subclass"; echo 8 > "$F/report_length"
+  # the standard boot keyboard report: 8 modifier bits, a reserved byte, 6 key codes; 5 LEDs back
+  printf '\x05\x01\x09\x06\xa1\x01\x05\x07\x19\xe0\x29\xe7\x15\x00\x25\x01\x75\x01\x95\x08\x81\x02\x95\x01\x75\x08\x81\x03\x95\x05\x75\x01\x05\x08\x19\x01\x29\x05\x91\x02\x95\x01\x75\x03\x91\x03\x95\x06\x75\x08\x15\x00\x25\x65\x05\x07\x19\x00\x29\x65\x81\x00\xc0' > "$F/report_desc"
+  echo "" > "$GD/UDC" 2>/dev/null
+  ln -s "$F" "$C/$FN"
+  echo "$UDC" > "$GD/UDC" || { say "Rebind failed"; exit 5; }
+  for i in $(seq 1 30); do ls /dev/hidg* >/dev/null 2>&1 && break; sleep 0.1; done
+  user_owns
+  say "on"
+  ;;
+off)
+  [ -n "$GD" ] || exit 0
+  C=$(ls -d "$GD"/configs/*/ | head -n1); C=${C%/}
+  [ -e "$C/$FN" ] || exit 0
+  echo "" > "$GD/UDC" 2>/dev/null
+  rm -f "$C/$FN"; rmdir "$GD/functions/$FN" 2>/dev/null
+  if [ "$GD" = "$G/znm" ]; then   # our own gadget: take it all down
+    rmdir "$C/strings/0x409" "$C" "$GD/strings/0x409" "$GD" 2>/dev/null
+  else
+    echo "$UDC" > "$GD/UDC"
+  fi
+  say "off"
+  ;;
+*) say "usage: zero-net-mon-hid on|off|status"; exit 64 ;;
+esac
