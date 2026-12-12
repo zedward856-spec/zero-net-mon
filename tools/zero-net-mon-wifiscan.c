@@ -578,19 +578,81 @@ static int copy_file(const char* src, const char* dst) {
 }
 
 // Reload the Wi-Fi driver: the chip starts over with whatever firmware file is in place.
+// The SDIO host the built-in Wi-Fi chip sits on: the mmc host with a Broadcom (0x02d0) SDIO
+// function. Fills "<driver dir>" and "<device name>" for an unbind / bind. Never the SD card's host.
+static int sdio_host(char* drv, size_t dlen, char* dev, size_t vlen) {
+    for (int h = 0; h < 4; ++h) {
+        char p[160], v[16] = "";
+        snprintf(p, sizeof p, "/sys/class/mmc_host/mmc%d/mmc%d:0001/mmc%d:0001:1/vendor", h, h, h);
+        FILE* f = fopen(p, "r");
+        if (!f) continue;
+        const int ok = fgets(v, sizeof v, f) != NULL;
+        fclose(f);
+        if (!ok || (strncmp(v, "0x02d0", 6) != 0 && strncmp(v, "0x04b4", 6) != 0)) continue;
+        char link[PATH_MAX], tgt[PATH_MAX];
+        snprintf(link, sizeof link, "/sys/class/mmc_host/mmc%d/device", h);
+        ssize_t n = readlink(link, tgt, sizeof tgt - 1);
+        if (n <= 0) continue;
+        tgt[n] = 0;
+        const char* base = strrchr(tgt, '/');
+        snprintf(dev, vlen, "%s", base ? base + 1 : tgt);
+        snprintf(link, sizeof link, "/sys/class/mmc_host/mmc%d/device/driver", h);
+        n = readlink(link, tgt, sizeof tgt - 1);
+        if (n <= 0) continue;
+        tgt[n] = 0;
+        base = strrchr(tgt, '/');
+        snprintf(drv, dlen, "/sys/bus/platform/drivers/%s", base ? base + 1 : tgt);
+        return 1;
+    }
+    return 0;
+}
+
+static int write_str(const char* path, const char* v) {
+    const int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    const ssize_t n = write(fd, v, strlen(v));
+    close(fd);
+    return n == (ssize_t)strlen(v) ? 0 : -1;
+}
+
+static int wait_builtin(int tenths) {
+    for (int i = 0; i < tenths; ++i) {
+        char n[IFNAMSIZ];
+        if (find_builtin(n, sizeof n)) { snprintf(g_if, sizeof g_if, "%s", n); return 1; }
+        nap_ms(100);
+    }
+    return 0;
+}
+
+// Restart the Wi-Fi driver so the chip loads the firmware file that is in place now.
+// Quiet first (interface down: nothing in flight on the SDIO bus while the driver goes), then a
+// pause before loading again. If the chip doesn't come back ("dongle is not responding"), reset
+// its SDIO slot (unbind / bind the host: the card is set up from scratch) and load once more.
 static void nexmon_reload(void) {
     const char* const off_cyw[] = {"/usr/sbin/modprobe", "-r", "brcmfmac_cyw", NULL};
     const char* const off[] = {"/usr/sbin/modprobe", "-r", "brcmfmac", NULL};
     const char* const on[] = {"/usr/sbin/modprobe", "brcmfmac", NULL};
+    char drv[PATH_MAX] = "", dev[64] = "", path[PATH_MAX + 16];
+    const int have_host = sdio_host(drv, sizeof drv, dev, sizeof dev);   // while the chip is still known
+    char ifn[IFNAMSIZ];
+    if (find_builtin(ifn, sizeof ifn)) { link_set(ifn, 0); nap_ms(1000); }
     run_quiet(off_cyw, 20);
     run_quiet(off, 20);
-    nap_ms(500);
+    nap_ms(1500);
     run_quiet(on, 20);
-    for (int i = 0; i < 150; ++i) {                    // up to 15 s for the interface to appear
-        char n[IFNAMSIZ];
-        if (find_builtin(n, sizeof n)) { snprintf(g_if, sizeof g_if, "%s", n); break; }
-        nap_ms(100);
-    }
+    if (wait_builtin(150)) return;                     // up to 15 s for the interface to appear
+    if (!have_host) return;
+    fprintf(stderr, "the Wi-Fi chip didn't answer: resetting its SDIO slot (%s)\n", dev);
+    run_quiet(off_cyw, 20);
+    run_quiet(off, 20);
+    snprintf(path, sizeof path, "%s/unbind", drv);
+    write_str(path, dev);
+    nap_ms(1500);
+    snprintf(path, sizeof path, "%s/bind", drv);
+    write_str(path, dev);
+    nap_ms(1500);
+    run_quiet(on, 20);
+    wait_builtin(150);
 }
 
 // "nexmon status|on|off": is the listening firmware installed / running, and put it in or take
@@ -612,7 +674,7 @@ static int nexmon_cmd(const char* what) {
         // Only over the exact original it was made from: another firmware (another system image,
         // a newer chip build) may not get on with the patch, and a hung chip needs a restart.
         char id[64] = "";
-        if (!installed && !(have && fw_id(ifn, id, sizeof id) && strcmp(id, NX_STOCK_FWID) == 0)) {
+        if (!installed && !(have && fw_id(ifn, id, sizeof id) && (strcmp(id, NX_STOCK_FWID) == 0 || strcmp(id, NX_FWID) == 0))) {
             fprintf(stderr, "this Wi-Fi firmware (%s) isn't the one the listening firmware was made for: not changing it\n",
                     id[0] ? id : "unknown");
             return 5;

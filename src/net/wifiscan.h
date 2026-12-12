@@ -137,6 +137,7 @@ enum class WsPhase { Idle, Starting, Running, Stopping, NoAdapter, NeedAdmin, Fa
 struct WsState {
     WsPhase phase{WsPhase::Idle};
     std::string iface;      // the USB adapter, "" if none
+    bool nexmon_off{false};   // Starting means "switching monitor mode OFF" (original firmware going back)
     bool builtin{false};    // listening with the built-in chip (nexmon): one channel, no signal strength
     std::string message;    // for NeedAdmin / Failed / after a stop: one or two lines
     int channel{0};         // where the adapter listens right now

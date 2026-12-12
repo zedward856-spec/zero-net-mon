@@ -1,7 +1,7 @@
 {
   "app_name": "Zero Net Mon",
   "package_name": "zero-net-mon",
-  "version": "0.1.14",
+  "version": "0.1.15",
   "description": "A network monitor for the CardputerZero, organised by its ports",
   "store": {
     "summary": "Network monitor by port: devices, open ports, Wi-Fi security, USB, live traffic.",

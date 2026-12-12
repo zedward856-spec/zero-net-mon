@@ -1068,7 +1068,7 @@ public:
 private:
     // With mu_ held, while nothing listens: is the adapter (still) there? Every two seconds.
     void look() {
-        if (running_) return;
+        if (running_ || force_builtin_) return;   // the built-in radio is named by work(), not by the dongle search
         const int64_t now = mono_ms();
         if (now - looked_ <= 2000) return;
         looked_ = now;
@@ -1253,6 +1253,8 @@ private:
     }
     static constexpr const char* kSandboxed =
         "This system runs apps in a sandbox that blocks admin rights (sudo), so the radio can't be switched to listening here.";
+    static constexpr const char* kRestartToListen = "The listening firmware is installed. Restart the CardputerZero to start listening (N undoes it).";
+    static constexpr const char* kRestartToFinish = "The original Wi-Fi firmware is back in place. Restart the CardputerZero to finish (OK undoes it).";
 
     // nx_op_: the firmware switch, then (on) listening. False: finished with a message.
     bool nexmon_apply(bool on, const std::string& helper) {
@@ -1260,17 +1262,14 @@ private:
         if (geteuid() != 0 && no_new_privs()) { finish(WsPhase::Failed, kSandboxed); return false; }
         {
             std::lock_guard<std::mutex> lk(mu_);
+            // the last listen's numbers belong to the firmware being swapped out: start from nothing
+            st_.fps = 0; st_.channel = 0; st_.nets.clear(); st_.channels.clear();
+            st_.counters = WsCounters{}; st_.builtin = false;
+            st_.nexmon_off = !on;
             st_.phase = WsPhase::Starting;
-            st_.message = on ? "Installing the listening firmware. Wi-Fi drops for a few seconds."
-                             : "Putting the original Wi-Fi firmware back. Wi-Fi drops for a few seconds.";
+            st_.message = on ? "Installing the listening firmware." : "Putting the original Wi-Fi firmware back.";
             ++st_.gen;
         }
-        auto wifi_up = [](const std::string& ifn) {
-            std::ifstream f("/sys/class/net/" + ifn + "/operstate");
-            std::string v;
-            return !ifn.empty() && std::getline(f, v) && v == "up";
-        };
-        const bool was_up = wifi_up(find_builtin_wifi());   // connected now: wait for it to join again
         std::string out;
         int rc = run(as_root(helper, {"nexmon", on ? "on" : "off"}), &out, true);
         if (rc == 1 && (trim(out).empty() || trim(out).rfind("sudo:", 0) == 0)) {   // sudo said no
@@ -1279,19 +1278,16 @@ private:
             return false;
         }
         if (rc != 0) { finish(WsPhase::Failed, trim(out).empty() ? "Could not change the firmware." : trim(out)); return false; }
-        out.clear();
-        rc = run(as_root(helper, {"nexmon", "reload"}), &out, true);
-        if (rc != 0) {
-            finish(WsPhase::Failed, (trim(out).empty() ? std::string("The Wi-Fi driver did not come back.") : trim(out)) +
-                                        " Restart the CardputerZero.");
+        // Only the firmware file changes. The chip picks it up at the next start of the CardputerZero
+        // (like Flint): reloading the driver live sometimes hangs the chip until a restart anyway.
+        const bool running = nexmon_running(find_builtin_wifi());
+        if (on) {
+            if (running) return true;   // still running it (its file had only been taken out): listen
+            finish(WsPhase::NoAdapter, kRestartToListen);
             return false;
         }
-        for (int i = 0; was_up && i < 250 && !stop_ && !wifi_up(find_builtin_wifi()); ++i) usleep(100000);   // up to 25 s
-        if (on && !nexmon_running(find_builtin_wifi())) {
-            finish(WsPhase::Failed, "The listening firmware did not start. Restart the CardputerZero and try again.");
-            return false;
-        }
-        if (!on) { finish(WsPhase::NoAdapter, "The original Wi-Fi firmware is back and running."); return false; }
+        finish(WsPhase::NoAdapter, running ? kRestartToFinish : "The original Wi-Fi firmware is back. Nothing else to do.");
+        return false;
         return true;
     }
 
@@ -1307,12 +1303,17 @@ private:
         std::string builtin;
         if (force_builtin_) {                 // started from the WLAN port: the built-in chip only
             const std::string b = find_builtin_wifi();
-            if (!nexmon_running(b)) {
-                std::lock_guard<std::mutex> lk(mu_);
-                st_.iface = b + " BUILT-IN";
-                ++st_.gen;
-                return finish(WsPhase::NoAdapter, geteuid() != 0 && no_new_privs() ? std::string(kSandboxed)
-                    : "Listening with the built-in Wi-Fi needs its listening firmware. OK installs it and starts (Wi-Fi drops for a few seconds).");
+            const std::string ns = nexmon_status();
+            const bool installed = ns.find("installed=1") != std::string::npos, running = nexmon_running(b);
+            if (!running || !installed) {
+                const char* why = !running && installed ? kRestartToListen : running && !installed ? kRestartToFinish
+                    : "Listening with the built-in Wi-Fi needs its listening firmware. OK installs it, then restart the CardputerZero.";
+                {
+                    std::lock_guard<std::mutex> lk(mu_);   // released before finish(), which locks it too
+                    st_.iface = b + " BUILT-IN";
+                    ++st_.gen;
+                }
+                return finish(WsPhase::NoAdapter, geteuid() != 0 && no_new_privs() ? std::string(kSandboxed) : std::string(why));
             }
             builtin = b;
         } else if (dongle.empty()) {

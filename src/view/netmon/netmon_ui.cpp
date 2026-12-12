@@ -489,6 +489,18 @@ const char* fn_name(NetMonUI::Fn f) {
         default: return "?";
     }
 }
+// Splits text into lines of at most n characters, breaking at spaces (a long word is cut).
+std::vector<std::string> wrap_words(std::string m, size_t n) {
+    std::vector<std::string> out;
+    while (!m.empty()) {
+        size_t cut = m.size() <= n ? m.size() : m.rfind(' ', n);
+        if (cut == std::string::npos || cut == 0) cut = std::min(n, m.size());
+        out.push_back(m.substr(0, cut));
+        m = m.substr(cut);
+        while (!m.empty() && m[0] == ' ') m.erase(0, 1);
+    }
+    return out;
+}
 const char* fn_desc(NetMonUI::Fn f) {
     switch (f) {
         case NetMonUI::Fn::NetScn: return "Link, address, gateway, DNS, uplink, portal";
@@ -1231,18 +1243,18 @@ bool NetMonUI::handle_key(uint32_t key, bool long_pressed) {
             }
             if (key == LV_KEY_ESC) { if (mon_) mon_->stop(); mon_rec_ = false; back(Scr::Hw); }
             else if (key == LV_KEY_ENTER && mon_ && mon_st_.phase == velvet::WsPhase::NoAdapter && mon_has_chip_ &&
-                     !mon_nexmon_running_ && hw_sel_ == HwWlan) {
-                // the built-in chip: put the listening firmware in and start it now, then listen
+                     !mon_nexmon_on_ && hw_sel_ == HwWlan) {
+                // the built-in chip: put the listening firmware in place (it starts at the next restart)
                 mon_->nexmon_switch(true);
                 sfx(velvet::Sfx::ToggleOn);
-                toast(mon_nexmon_on_ ? "STARTING THE LISTENING FIRMWARE" : "INSTALLING THE LISTENING FIRMWARE");
+                toast(mon_nexmon_running_ ? "LISTENING FIRMWARE KEPT" : "INSTALLING THE LISTENING FIRMWARE");
             }
-            else if ((key == 'n' || key == 'N') && mon_ && mon_has_chip_ && (mon_nexmon_on_ || mon_nexmon_running_) &&
+            else if ((key == 'n' || key == 'N') && mon_ && mon_has_chip_ && mon_nexmon_on_ &&
                      (mon_st_.phase == velvet::WsPhase::NoAdapter || mon_st_.phase == velvet::WsPhase::Failed || mon_st_.builtin)) {
                 // the original firmware back, running again at once (normal Wi-Fi)
                 mon_->nexmon_switch(false);
                 sfx(velvet::Sfx::ToggleOff);
-                toast("ORIGINAL WI-FI FIRMWARE: SWITCHING BACK");
+                toast("MONITOR MODE OFF: ORIGINAL FIRMWARE BACK IN PLACE");
             }
             else if (key >= '0' && key <= '9' && mon_ && mon_ch_typed_.size() < 3) {
                 mon_ch_typed_ += static_cast<char>(key);   // a channel number: applied on OK or after a pause
@@ -1345,12 +1357,16 @@ void NetMonUI::draw_top(lv_layer_t* l, const std::string& crumb) {
     line(l, 0, 14, W, 14, kYelMid);
     // the small mark
     dots(l, kZ, 3, 3, 1, kYel); dots(l, kN, 10, 3, 1, kRed); dots(l, kM, 17, 3, 1, kBlue);
-    text(l, 26, 1, fit("//" + crumb, 29), F12(), kYel);   // stops short of the MUTE mark
+    // A long title takes the room of the MUTE mark and the hex readout (up to the clock) instead of being cut.
+    const std::string title = "//" + crumb;
+    const bool wide = title.size() > 29;
+    text(l, 26, 1, fit(title, wide ? 36 : 29), F12(), kYel);
     // a ticking hex readout and the clock
     std::time_t tt = std::time(nullptr);
     char clk[8];
     std::strftime(clk, sizeof clk, "%H:%M", std::localtime(&tt));
     text_r(l, W - 3, 1, clk, F12(), kWhite);
+    if (wide) return;
     text_r(l, W - 38, 1, "0x" + hex4(hash(t_ / 120)), F12(), kFaint);
     if (scan_.busy() && (t_ / 300) % 2) box(l, W - 80, 4, 6, 6, kRed);
     text(l, W - 112, 1, snd_ && snd_->enabled() ? "SND" : "MUTE", F12(), snd_ && snd_->enabled() ? kBlue : kFaint);
@@ -1506,8 +1522,10 @@ void NetMonUI::draw_hw(lv_layer_t* l) {
             {"LINK", i.wireless ? std::string("802.11 ") + (i.usb ? "USB" : "SDIO") : (i.speed > 0 ? std::to_string(i.speed) + "M " + up(i.duplex) : "-")},
             {"RX/TX", fmt_bytes(i.rx) + " / " + fmt_bytes(i.tx)},
         };
+        const bool hint = i.ip.empty() && (hw_sel_ == HwUsbA || hw_sel_ == HwUsbC);   // shown in the last row
         int y = ry + 24;
         for (const auto& r : rows) {
+            if (hint && &r == &rows[4]) break;
             text(l, rx + 8, y, r.first, F12(), kYelMid);
             text(l, rx + 50, y, fit(r.second, 24), F12(), kWhite);
             y += 13;
@@ -1522,8 +1540,8 @@ void NetMonUI::draw_hw(lv_layer_t* l) {
             y += 13;
         }
         if (bts_hw_.empty()) text(l, rx + 8, y, "No Bluetooth controller.", F12(), kFaint);
-        text(l, rx + 8, ry + 70, "Scans with the default radio.", F12(), kFaint);
-        text(l, rx + 8, ry + 83, "Trackers flash red.", F12(), kFaint);
+        text(l, rx + 8, ry + 54, "Scans with the default radio.", F12(), kFaint);
+        text(l, rx + 8, ry + 67, "Trackers flash red.", F12(), kFaint);
     } else if (hw_sel_ == HwUsbA || hw_sel_ == HwUsbC) {
         const auto ds = port_devices(hw_sel_);
         text(l, rx + 8, ry + 4, kHwName[hw_sel_], F16(), ds.empty() ? kGrey : kRed);
@@ -1544,12 +1562,15 @@ void NetMonUI::draw_hw(lv_layer_t* l) {
         text(l, rx + 8, ry + 26, hw_sel_ == HwEth ? "No cable or no chip." : "No radio.", F12(), kFaint);
     }
     if (have && i.ip.empty() && (hw_sel_ == HwUsbA || hw_sel_ == HwUsbC))
-        text(l, rx + 8, ry + rh - 30, i.wireless ? "NOT JOINED: AIRSCN works" : "NO ADDRESS: plug a network in", F12(), kYel);
+        text(l, rx + 8, ry + 24 + 4 * 13, i.wireless ? "NOT JOINED: AIRSCN works" : "NO ADDRESS: plug a network in", F12(), kYel);
     if (!fs.empty()) {
         const std::string d = fs[fn_sel_] != Fn::MonMode ? std::string(fn_desc(fs[fn_sel_]))
                             : mon_nexmon_on_ != mon_nexmon_running_ ? std::string("Restart the CardputerZero to apply")
                             : mon_nexmon_on_ ? std::string("ON: MONSCN listens on 1 channel") : std::string("OK: listen-only monitor mode");
-        text(l, rx + 8, ry + rh - 16, fit(d, 32), F12(), kBlue);
+        auto lines = wrap_words(d, 32);
+        if (lines.size() > 2) { lines.resize(2); lines[1] = fit(lines[1] + " ...", 32); }
+        for (size_t k = 0; k < lines.size(); ++k)
+            text(l, rx + 8, ry + rh - 16 - 12 * static_cast<int>(lines.size() - 1 - k), lines[k], F12(), kBlue);
     }
     draw_hints(l, {{"^v", "PICK"}, {"OK", "RUN"}, {"ESC", "BACK"}});
 }
@@ -1783,7 +1804,7 @@ void NetMonUI::draw_result(lv_layer_t* l) {
         const auto bs = scan_.bts();
         int tr = 0;
         for (const auto& d : bs) tr += d.tracker;
-        draw_top(l, "BTSCN > " + std::to_string(bs.size()) + " DEVICES" + (tr ? " / " + std::to_string(tr) + " TRACKER" : ""));
+        draw_top(l, "BTSCN > " + std::to_string(bs.size()) + " DEVICES" + (tr ? " / " + std::to_string(tr) + (tr == 1 ? " TRACKER" : " TRACKERS") : ""));
         scroll(static_cast<int>(bs.size()));
         for (int r = 0; r < rows && list_top_ + r < static_cast<int>(bs.size()); ++r) {
             const BtDev& d = bs[list_top_ + r];
@@ -1792,7 +1813,7 @@ void NetMonUI::draw_result(lv_layer_t* l) {
             const int pct = std::clamp((d.rssi + 100) * 2, 0, 100);
             signal_bars(l, 6, y + 1, pct, sel ? kInk : kRed);
             text(l, 30, y + 1, fit(ascii(d.name.empty() ? d.addr : d.name), 18), F12(), sel ? kInk : d.paired ? kYel : kWhite);
-            text(l, 146, y + 1, fit(d.kind, 13), F12(), sel ? kInk : d.tracker ? kRed : kBlue);
+            text(l, 146, y + 1, fit(d.kind, 20), F12(), sel ? kInk : d.tracker ? kRed : kBlue);
             text_r(l, W - 6, y + 1, std::to_string(d.rssi) + "dBm", F12(), sel ? kInk : kGrey);
         }
         if (bs.empty()) text(l, 8, 24, "NOTHING HEARD", F14(), kGrey);
@@ -2217,7 +2238,7 @@ void NetMonUI::draw_mon(lv_layer_t* l) {
             text(l, ax + 6, ay + ah - 14, chs, F12(), kYel);
         }
     }
-    text_r(l, ax + aw - 6, ay + ah - 14, std::to_string(st.fps) + " F/S", F12(), kBlue);
+    text_r(l, ax + aw - 6, ay + ah - 14, std::to_string(st.phase == velvet::WsPhase::Running ? st.fps : 0) + " F/S", F12(), kBlue);
     // under it: what was counted
     const auto& c = st.counters;
     auto cnt_line = [&](int y, const char* k, uint64_t v, uint32_t col) {
@@ -2231,12 +2252,16 @@ void NetMonUI::draw_mon(lv_layer_t* l) {
     const int lx = 130, rows = 8;
     if (st.phase != velvet::WsPhase::Running || st.nets.empty()) {
         const bool bad = st.phase == velvet::WsPhase::Failed || st.phase == velvet::WsPhase::NeedAdmin || st.phase == velvet::WsPhase::NoAdapter;
-        text(l, lx, 22, ws_phase_text(st.phase), F14(), bad ? kRed : kYel);
+        // the built-in radio isn't "missing a USB adapter": it just isn't listening (yet)
+        const bool on_chip = st.phase == velvet::WsPhase::NoAdapter && st.iface.find("BUILT-IN") != std::string::npos;
+        text(l, lx, 22, on_chip ? (mon_nexmon_on_ && !mon_nexmon_running_ ? "RESTART TO LISTEN"
+                                : !mon_nexmon_on_ && mon_nexmon_running_ ? "RESTART TO FINISH" : "NOT LISTENING") : st.phase == velvet::WsPhase::Starting && st.nexmon_off ? "MONITOR MODE OFF..." : ws_phase_text(st.phase), F14(),
+             on_chip ? kYel : bad ? kRed : kYel);
         int y = 42;
-        std::string m = st.phase == velvet::WsPhase::NoAdapter && !mon_nexmon_msg_.empty() ? mon_nexmon_msg_ : st.message;
-        while (!m.empty() && y < 120) {
-            text(l, lx, y, fit(ascii(m.substr(0, 30)), 31), F12(), kGrey);
-            m = m.size() > 30 ? m.substr(30) : "";
+        std::string m = ascii(st.phase == velvet::WsPhase::NoAdapter && !mon_nexmon_msg_.empty() ? mon_nexmon_msg_ : st.message);
+        for (const std::string& line : wrap_words(m, 30)) {
+            if (y >= 120) break;
+            text(l, lx, y, line, F12(), kGrey);
             y += 12;
         }
         if (!bad) sweep_bar(l, lx, 128, 180, 5, kBlue, kBlueDim, t_);
@@ -2258,31 +2283,33 @@ void NetMonUI::draw_mon(lv_layer_t* l) {
     }
     if (mon_pick_) draw_mon_pick(l);
     if (!st.warnings.empty()) {
-        cut_fill(l, 2, 140, W - 4, 13, (t_ / 300) % 2 ? kRed : kRedDim, 3);
-        text(l, 6, 140, fit(up(st.warnings[0].title) + ": " + st.warnings[0].ssid, 50), F12(), kInk);
+        cut_fill(l, 128, 140, W - 130, 13, (t_ / 300) % 2 ? kRed : kRedDim, 3);   // right half: the counters stay visible
+        text(l, 132, 140, fit(up(st.warnings[0].title) + ": " + st.warnings[0].ssid, 31), F12(), kInk);
     } else if (st.recording || mon_rec_) {
         // packet recording: a blinking dot, frames and size so far
         const bool lit = (t_ / 500) % 2 == 0;
-        cut_fill(l, 2, 140, W - 4, 13, kRedDim, 3);
-        if (lit) box(l, 7, 143, 7, 7, kRed);
+        cut_fill(l, 128, 140, W - 130, 13, kRedDim, 3);
+        if (lit) box(l, 133, 143, 7, 7, kRed);
         const uint64_t kb = st.rec_bytes / 1024;
         const std::string size = kb >= 1024 ? std::to_string(kb / 1024) + "." + std::to_string(kb % 1024 * 10 / 1024) + " MB"
                                             : std::to_string(kb) + " KB";
-        text(l, 18, 140, st.recording ? "REC  " + std::to_string(st.rec_frames) + " FRAMES  " + size : std::string("REC  STARTING..."),
+        text(l, 144, 140, st.recording ? "REC  " + std::to_string(st.rec_frames) + " FRAMES  " + size : std::string("REC  STARTING..."),
              F12(), kWhite);
     } else if (!st.rec_file.empty()) {
         const size_t slash = st.rec_file.rfind('/');
-        text(l, 6, 140, fit("SAVED ~/Captures/" + (slash == std::string::npos ? st.rec_file : st.rec_file.substr(slash + 1)), 50),
+        text(l, 132, 140, fit("SAVED " + (slash == std::string::npos ? st.rec_file : st.rec_file.substr(slash + 1)), 31),
              F12(), kBlue);
     }
     if (st.phase == velvet::WsPhase::NoAdapter && mon_has_chip_ && hw_sel_ == HwWlan && !mon_nexmon_running_) {
-        if (mon_nexmon_on_) draw_hints(l, {{"OK", "START"}, {"N", "ORIGINAL"}, {"ESC", "BACK"}});
+        if (mon_nexmon_on_) draw_hints(l, {{"N", "UNDO"}, {"ESC", "BACK"}});              // installed: restart to listen
         else draw_hints(l, {{"OK", "INSTALL"}, {"ESC", "BACK"}});
     }
+    else if (st.phase == velvet::WsPhase::NoAdapter && mon_has_chip_ && hw_sel_ == HwWlan && !mon_nexmon_on_)
+        draw_hints(l, {{"OK", "UNDO"}, {"ESC", "BACK"}});                                 // put back: restart to finish
     else if (st.phase == velvet::WsPhase::NoAdapter && mon_has_chip_ && mon_nexmon_on_)
-        draw_hints(l, {{"N", "ORIGINAL"}, {"ESC", "BACK"}});
+        draw_hints(l, {{"N", "MON OFF"}, {"ESC", "BACK"}});
     else if (mon_pick_) draw_hints(l, {{"^v", "PICK"}, {"OK", "LISTEN"}, {"ESC", "BACK"}});
-    else if (st.builtin) draw_hints(l, {{"L", "NETWORK"}, {"0-9", "CH"}, {"R", mon_rec_ ? "STOP REC" : "REC"}, {"ESC", "STOP"}});
+    else if (st.builtin) draw_hints(l, {{"L", "NET"}, {"0-9", "CH"}, {"R", mon_rec_ ? "REC OFF" : "REC"}, {"N", "MON OFF"}, {"ESC", "STOP"}});
     else draw_hints(l, {{"OK", "NETWORK"}, {"0-9", "CHANNEL"}, {"R", mon_rec_ ? "STOP REC" : "RECORD"}, {"ESC", "STOP"}});
 }
 
